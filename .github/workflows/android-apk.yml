@@ -69,11 +69,18 @@ jobs:
         run: |
           sdkmanager --version
           yes | sdkmanager --licenses > /dev/null || true
+          # 平台包已按小版本发布：没有 "android-37"，只有 37.0 / 37.1 / 37.2
           sdkmanager --install \
             "platform-tools" \
-            "platforms;android-37" \
+            "platforms;android-37.0" \
+            "platforms;android-37.2" \
             "build-tools;37.0.0" \
             "ndk;${NDK_VERSION}"
+          # 项目的 compileSdk = 37 会去找 platforms/android-37，给它一个桥
+          if [ ! -d "$ANDROID_SDK_ROOT/platforms/android-37" ]; then
+            ln -sfn "$ANDROID_SDK_ROOT/platforms/android-37.0" "$ANDROID_SDK_ROOT/platforms/android-37"
+          fi
+          ls "$ANDROID_SDK_ROOT/platforms"
           sdkmanager --list_installed | sed -n '1,40p'
 
       - name: 导出 NDK 路径
