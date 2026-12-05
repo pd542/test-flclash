@@ -104,6 +104,13 @@ func (u *URLTest) healthCheck() {
 }
 
 func (u *URLTest) fast(touch bool) C.Proxy {
+	// 换网后重测一遍，并丢掉按旧链路算出来的缓存选路：
+	// 从 wifi/联通 切到电信时，原来最快的那台节点可能根本拨不通，
+	// 而 url-test 的 next check 在 interval（这里 300s）之后，中间就是"没网"。
+	if u.retestOnNewNetwork(u.testUrl, u.expectedStatus) {
+		u.fastSingle.Reset()
+	}
+
 	// A rebuilt group starts on its first member, which subscriptions often fill
 	// with a traffic notice; held for the whole cache window, that pick outlasts
 	// the first health check and fails every connection meanwhile. The hold keeps

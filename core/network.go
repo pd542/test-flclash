@@ -32,11 +32,22 @@ func handleGetNetwork() networkState {
 // generation, so the group picks the new member before the next dial rather
 // than on its next poll.
 func handleSetNetwork(params networkSetParams) (networkState, error) {
+	before := nettype.Current()
 	err := nettype.SetOverride(params.Kind, params.Carrier, time.Duration(params.TTL)*time.Second)
 	if err != nil {
 		return networkState{}, &MethodError{Code: "invalid_arguments", Message: err.Error()}
 	}
-	return toNetworkState(nettype.Current()), nil
+	after := nettype.Current()
+
+	// 真的换网了就把旧链路的东西一次性作废：挂着的连接、DNS 缓存、
+	// 各组成员上一张网测出来的存活/延迟。少做任何一件，都要等到
+	// 各自的超时或轮询周期到点才知道世界变了——这就是切换慢的来源。
+	// 同值重复上报（Android 每次信号变化都会上报）不会走到这里。
+	if before.Kind != after.Kind || before.Carrier != after.Carrier {
+		handleResetNetwork()
+	}
+
+	return toNetworkState(after), nil
 }
 
 func toNetworkState(snapshot nettype.Snapshot) networkState {

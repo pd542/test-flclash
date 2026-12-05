@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	stdatomic "sync/atomic"
 	"strings"
 	"sync"
 	"time"
@@ -11,12 +12,23 @@ import (
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/nettype"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/dlclark/regexp2"
 	"golang.org/x/exp/slices"
+)
+
+const (
+	// networkRetestTimeout bounds the one re-test that follows a handover. It is
+	// deliberately short: the caller is a dial that is waiting for it.
+	networkRetestTimeout = 2 * time.Second
+	// networkRetestMaxMembers keeps a provider-backed group (146 nodes) from
+	// testing everything again on every handover; its members are already on the
+	// provider's own timer.
+	networkRetestMaxMembers = 64
 )
 
 type GroupBase struct {
@@ -40,6 +52,15 @@ type GroupBase struct {
 	getProxiesMutex  sync.Mutex
 	providerVersions []uint32
 	providerProxies  []C.Proxy
+
+	// netGen is the network generation this group's alive flags were measured on.
+	// A flag from a link the device has left says nothing about the new one:
+	// on 电信蜂窝 (CTWAP APN) the LAN proxy at 10.0.0.200:80 answers while DIRECT
+	// times out, on wifi it is exactly the other way round. Trusting the old flag
+	// makes the first dial after a handover repeat the old choice, spend its whole
+	// timeout on it and only then start testing — that gap is what shows up as
+	// "从别的网切到电信要过一阵子才恢复".
+	netGen stdatomic.Uint64
 }
 
 type GroupBaseOption struct {
@@ -101,7 +122,61 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
 		gb.maxFailedTimes = 5
 	}
 
+	// Start level with the network the process booted on: the first dial must not
+	// pay for a re-test, only a real handover does.
+	gb.netGen.Store(nettype.Generation())
+
 	return gb
+}
+
+// networkStale reports whether the device has moved since this group last
+// measured its members, and records the new generation so that only the first
+// caller pays for the re-test.
+func (gb *GroupBase) networkStale() bool {
+	gen := nettype.Generation()
+	if gb.netGen.Load() == gen {
+		return false
+	}
+	gb.netGen.Store(gen)
+	return true
+}
+
+// retestOnNewNetwork measures every member of the group again on the network the
+// device just moved to, waiting at most networkRetestTimeout.
+//
+// It exists because GroupBase.healthCheck only refreshes provider vehicles: a
+// group of hand-written proxies would otherwise keep the verdict from the link
+// it left behind forever, and the "激活健康检查" path in onDialFailed ignores
+// failures whose member is DIRECT — which is exactly the member that breaks when
+// the device lands on 电信. Returns true when a test was actually run, so callers
+// that cache a pick (url-test) can drop that cache.
+func (gb *GroupBase) retestOnNewNetwork(testUrl, expectedStatus string) bool {
+	if testUrl == "" || !gb.networkStale() {
+		return false
+	}
+
+	proxies := gb.GetProxies(false)
+	if len(proxies) == 0 || len(proxies) > networkRetestMaxMembers {
+		return false
+	}
+
+	expected, _ := utils.NewUnsignedRanges[uint16](expectedStatus)
+
+	ctx, cancel := context.WithTimeout(context.Background(), networkRetestTimeout)
+	defer cancel()
+
+	delays, err := gb.URLTest(ctx, testUrl, expected)
+
+	alive := 0
+	for _, delay := range delays {
+		if delay > 0 {
+			alive++
+		}
+	}
+	log.Infoln("[Network] group [%s] re-tested %d member(s) after a network change, %d alive (err: %v)",
+		gb.Name(), len(delays), alive, err)
+
+	return true
 }
 
 func (gb *GroupBase) Hidden() bool {

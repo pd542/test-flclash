@@ -103,6 +103,11 @@ func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 }
 
 func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
+	// 换网后的第一次（也是唯一一次）重测：不这么做，这一拨会照着旧链路的存活
+	// 结论去拨——从 wifi 切到电信时它会选 DIRECT，而 CTWAP 下 DIRECT 是死的，
+	// 于是每条连接先烧掉一个超时，直到某次探测才发现 10.0.0.200 能用了。
+	f.retestOnNewNetwork(f.testUrl, f.expectedStatus)
+
 	proxies := f.GetProxies(touch)
 	for _, proxy := range proxies {
 		if len(f.selected) == 0 {
