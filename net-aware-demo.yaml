@@ -1,0 +1,22 @@
+log-level: info
+external-controller: 127.0.0.1:19090
+
+proxies:
+  - {name: HK-WIFI, type: direct}
+  - {name: HK-UNICOM, type: direct}
+  - {name: HK-TELECOM, type: direct}
+  - {name: HK-FALLBACK, type: direct}
+
+proxy-groups:
+  - name: AUTO
+    type: network
+    network:
+      wifi: [HK-WIFI]
+      cellular-unicom: [HK-UNICOM]
+      telecom: [HK-TELECOM]
+      default: [HK-FALLBACK]
+    detect-interval: 2
+    default-network: default
+
+rules:
+  - MATCH,AUTO
