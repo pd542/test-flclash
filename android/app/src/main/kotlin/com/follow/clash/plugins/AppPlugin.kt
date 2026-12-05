@@ -754,7 +754,7 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
         networkWatcher = flutterPluginBinding.applicationContext
             .getSystemService(ConnectivityManager::class.java)
             ?.let { connectivity ->
-                DefaultNetworkWatcher(connectivity) { state ->
+                DefaultNetworkWatcher(connectivity, flutterPluginBinding.applicationContext) { state ->
                     channel.invokeMethod("networkChanged", state)
                 }
             }

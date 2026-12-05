@@ -95,8 +95,10 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 	if _, ok := config["interface-name"]; ok {
 		log.Errorln("The group [%s] with interface-name configuration was removed, please set it directly on the proxy instead", groupOption.Name)
 	}
-	if _, ok := config["dialer-proxy"]; ok {
-		log.Errorln("The group [%s] with dialer-proxy configuration is not allowed, please set it directly on the proxy instead", groupOption.Name)
+	if dialer, ok := config["dialer-proxy"].(string); ok && dialer != "" {
+		// 组没有自己的 dialer，这一项由 config 层下推给成员（resolveGroupDialerProxies），
+		// 这里只确认它确实被接住了，别再误报成「不允许」。
+		log.Infoln("The group [%s] dials through [%s], applied to its members", groupOption.Name, dialer)
 	}
 
 	groupName := groupOption.Name

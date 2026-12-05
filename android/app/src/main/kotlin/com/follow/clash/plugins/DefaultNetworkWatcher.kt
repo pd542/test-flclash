@@ -1,16 +1,19 @@
 package com.follow.clash.plugins
 
+import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
+import android.telephony.TelephonyManager
 import com.follow.clash.common.GlobalState
 
 // `activeNetwork` can name the previous default for seconds after the callbacks moved on.
 class DefaultNetworkWatcher(
     private val connectivity: ConnectivityManager,
-    private val onChanged: (Map<String, Boolean>) -> Unit,
+    private val context: Context,
+    private val onChanged: (Map<String, Any?>) -> Unit,
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private val report = Runnable { onChanged(state()) }
@@ -56,14 +59,60 @@ class DefaultNetworkWatcher(
         handler.postDelayed(report, SETTLE_MILLIS)
     }
 
-    private fun state(): Map<String, Boolean> {
+    // The Core has a network-aware group that needs the transport and, on
+    // cellular, the operator: an interface name says "rmnet0", never "China
+    // Telecom". `kind` is what the Core matches first; `carrier` is only
+    // meaningful on cellular and is left null elsewhere, because a phone on
+    // Wi-Fi still knows its SIM operator and reporting it would be a lie.
+    private fun state(): Map<String, Any?> {
         val capabilities = current?.second
         fun has(transport: Int) = capabilities?.hasTransport(transport) == true
+
+        val wifi = has(NetworkCapabilities.TRANSPORT_WIFI) ||
+            has(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+        val ethernet = has(NetworkCapabilities.TRANSPORT_ETHERNET)
+        val cellular = has(NetworkCapabilities.TRANSPORT_CELLULAR)
+        val kind = when {
+            wifi -> "wifi"
+            ethernet -> "ethernet"
+            cellular -> "cellular"
+            else -> null // VPN 或未知：交给 Core 自己按默认路由判断
+        }
+
         return mapOf(
-            "wifi" to (has(NetworkCapabilities.TRANSPORT_WIFI) ||
-                has(NetworkCapabilities.TRANSPORT_WIFI_AWARE)),
+            "wifi" to wifi,
             "vpn" to has(NetworkCapabilities.TRANSPORT_VPN),
+            "kind" to kind,
+            "carrier" to if (cellular) carrier() else null,
         )
+    }
+
+    // MCC+MNC first: it survives a localised operator name. getNetworkOperator()
+    // needs no permission, unlike the *Name() variants on newer Androids.
+    private fun carrier(): String? {
+        val telephony = runCatching {
+            context.getSystemService(TelephonyManager::class.java)
+        }.getOrNull()
+
+        val operator = runCatching { telephony?.networkOperator }.getOrNull().orEmpty()
+        if (operator.length >= 5 && operator.startsWith("460")) {
+            when (operator.substring(3)) {
+                "03", "05", "11" -> return "telecom"   // 中国电信
+                "01", "06", "09" -> return "unicom"    // 中国联通
+                "00", "02", "04", "07", "08" -> return "cmcc" // 中国移动
+                "15" -> return "broadnet"              // 中国广电
+            }
+        }
+
+        val name = runCatching { telephony?.networkOperatorName }
+            .getOrNull().orEmpty().uppercase()
+        return when {
+            name.contains("TELECOM") || name.contains("电信") -> "telecom"
+            name.contains("UNICOM") || name.contains("联通") -> "unicom"
+            name.contains("MOBILE") || name.contains("移动") -> "cmcc"
+            name.contains("BROADNET") || name.contains("广电") -> "broadnet"
+            else -> null
+        }
     }
 }
 

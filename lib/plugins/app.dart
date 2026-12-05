@@ -6,6 +6,8 @@ import 'dart:isolate';
 import 'package:dio/dio.dart' show CancelToken, ProgressCallback;
 import 'package:fl_clash/common/boot_record.dart';
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/core/lib.dart' show coreLib;
+import 'package:fl_clash/core/method.dart' show CoreMethod;
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/app_icon.dart';
@@ -58,10 +60,31 @@ class App extends AppIconSource {
               vpn: state['vpn'] as bool,
             ),
           );
+          unawaited(_reportNetworkType(state));
         default:
           throw MissingPluginException();
       }
     });
+  }
+
+  /// Android 的 NetworkWatcher 顺带把网络类型和运营商带过来了：
+  /// 网卡名里只有 "rmnet0"，判断不了电信还是联通，只有 TelephonyManager 知道。
+  /// 这里把它交给 Core 的 network.set，网络类型组就能立刻换到对应上游。
+  Future<void> _reportNetworkType(Map state) async {
+    final kind = state['kind'] as String?;
+    if (kind == null) {
+      // VPN 或判断不出来：不覆盖，让 Core 自己按默认路由判断
+      return;
+    }
+    try {
+      await coreLib?.invokeMethod(
+        method: CoreMethod.networkSet,
+        arguments: {'kind': kind, 'carrier': state['carrier'] as String? ?? ''},
+        timeout: const Duration(seconds: 2),
+      );
+    } catch (error) {
+      commonPrint.log('reportNetworkType error: $error');
+    }
   }
 
   factory App() {

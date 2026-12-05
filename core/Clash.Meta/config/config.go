@@ -898,8 +898,22 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	proxies["PASS-RULE"] = adapter.NewProxy(outbound.NewPassRule())
 	proxyList = append(proxyList, "DIRECT", "REJECT")
 
+	// A group has no dialer of its own, so `dialer-proxy` written on one belongs
+	// on the members that actually open the connection. Resolve it before the
+	// proxies are parsed, otherwise the option would just be dropped.
+	groupDialers := resolveGroupDialerProxies(groupsConfig, providersConfig)
+
 	// parse proxy
 	for idx, mapping := range proxiesConfig {
+		if name, ok := mapping["name"].(string); ok {
+			if dialer, exists := groupDialers[name]; exists {
+				if _, set := mapping["dialer-proxy"]; !set {
+					mapping["dialer-proxy"] = dialer
+					log.Infoln("proxy [%s] dials through [%s], inherited from its group", name, dialer)
+				}
+			}
+		}
+
 		proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(T.Tunnel))
 		if err != nil {
 			return nil, nil, fmt.Errorf("proxy %d: %w", idx, err)
@@ -997,6 +1011,112 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 
 	SetProxyNameList(proxyList)
 	return proxies, providersMap, nil
+}
+
+// resolveGroupDialerProxies turns `dialer-proxy` written on a proxy-group into a
+// per-proxy setting, keyed by proxy name.
+//
+// The hop belongs on whoever opens the TCP connection, and a group does not: it
+// only picks a member. So a group-level dialer-proxy is pushed down to its
+// members, following nested groups and `use` providers, and a member that
+// already carries its own dialer-proxy keeps it — the explicit setting wins.
+func resolveGroupDialerProxies(groupsConfig []map[string]any, providersConfig map[string]map[string]any) map[string]string {
+	type groupInfo struct {
+		dialer  string
+		members []string
+		use     []string
+	}
+
+	groups := make(map[string]*groupInfo, len(groupsConfig))
+	order := make([]string, 0, len(groupsConfig))
+
+	for _, mapping := range groupsConfig {
+		name, _ := mapping["name"].(string)
+		if name == "" {
+			continue
+		}
+		info := &groupInfo{}
+		if dialer, ok := mapping["dialer-proxy"].(string); ok {
+			info.dialer = strings.TrimSpace(dialer)
+		}
+		info.members = append(info.members, toStringSlice(mapping["proxies"])...)
+		info.use = append(info.use, toStringSlice(mapping["use"])...)
+		groups[name] = info
+		order = append(order, name)
+	}
+
+	// Nested groups inherit the hop, but only when they do not set their own.
+	// A fixed number of passes keeps a group cycle from spinning here; the
+	// circular-reference check later reports it properly.
+	for pass := 0; pass < 8; pass++ {
+		changed := false
+		for _, name := range order {
+			info := groups[name]
+			if info.dialer == "" {
+				continue
+			}
+			for _, member := range info.members {
+				child, isGroup := groups[member]
+				if !isGroup {
+					continue
+				}
+				if child.dialer == "" {
+					child.dialer = info.dialer
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	resolved := make(map[string]string)
+	for _, name := range order {
+		info := groups[name]
+		if info.dialer == "" {
+			continue
+		}
+		for _, member := range info.members {
+			if _, isGroup := groups[member]; isGroup {
+				continue
+			}
+			if member == info.dialer { // 自己指向自己，交给环检测报错
+				continue
+			}
+			if _, exists := resolved[member]; !exists {
+				resolved[member] = info.dialer
+			}
+		}
+		for _, providerName := range info.use {
+			provider, ok := providersConfig[providerName]
+			if !ok {
+				continue
+			}
+			if _, set := provider["dialer-proxy"]; !set {
+				provider["dialer-proxy"] = info.dialer
+				log.Infoln("provider [%s] dials through [%s], inherited from group [%s]", providerName, info.dialer, name)
+			}
+		}
+	}
+	return resolved
+}
+
+func toStringSlice(value any) []string {
+	list, ok := value.([]any)
+	if !ok {
+		if single, ok := value.(string); ok && single != "" {
+			return []string{single}
+		}
+		return nil
+	}
+	names := make([]string, 0, len(list))
+	for _, item := range list {
+		if name, ok := item.(string); ok && name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func parseListeners(cfg *RawConfig) (listeners map[string]C.InboundListener, err error) {
