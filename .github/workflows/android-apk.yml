@@ -53,14 +53,20 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
+      # ubuntu-latest 镜像里 SDK 在，但 cmdline-tools 不在 PATH 上，
+      # 直接调 sdkmanager 会 command not found（第一版就是这么挂的）
+      - uses: android-actions/setup-android@v3
+
       - name: Android SDK 组件
         run: |
+          sdkmanager --version
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager --install \
             "platform-tools" \
             "platforms;android-37" \
             "build-tools;37.0.0" \
             "ndk;${NDK_VERSION}"
+          sdkmanager --list_installed | sed -n '1,40p'
 
       - name: 导出 NDK 路径
         run: |
