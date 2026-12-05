@@ -901,7 +901,10 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	// A group has no dialer of its own, so `dialer-proxy` written on one belongs
 	// on the members that actually open the connection. Resolve it before the
 	// proxies are parsed, otherwise the option would just be dropped.
-	groupDialers := resolveGroupDialerProxies(groupsConfig, providersConfig)
+	groupDialers, err := resolveGroupDialerProxies(groupsConfig, providersConfig)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// parse proxy
 	for idx, mapping := range proxiesConfig {
@@ -909,7 +912,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 			if dialer, exists := groupDialers[name]; exists {
 				if _, set := mapping["dialer-proxy"]; !set {
 					mapping["dialer-proxy"] = dialer
-					log.Infoln("proxy [%s] dials through [%s], inherited from its group", name, dialer)
+					log.Debugln("proxy [%s] dials through [%s], inherited from its group", name, dialer)
 				}
 			}
 		}
@@ -1020,7 +1023,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 // only picks a member. So a group-level dialer-proxy is pushed down to its
 // members, following nested groups and `use` providers, and a member that
 // already carries its own dialer-proxy keeps it — the explicit setting wins.
-func resolveGroupDialerProxies(groupsConfig []map[string]any, providersConfig map[string]map[string]any) map[string]string {
+func resolveGroupDialerProxies(groupsConfig []map[string]any, providersConfig map[string]map[string]any) (map[string]string, error) {
 	type groupInfo struct {
 		dialer  string
 		members []string
@@ -1038,6 +1041,10 @@ func resolveGroupDialerProxies(groupsConfig []map[string]any, providersConfig ma
 		info := &groupInfo{}
 		if dialer, ok := mapping["dialer-proxy"].(string); ok {
 			info.dialer = strings.TrimSpace(dialer)
+		}
+		if info.dialer == name {
+			// 组把自己当上游是死循环，直接拒绝，比留到运行时 dialer loop 里发现好
+			return nil, fmt.Errorf("proxy group [%s]: dialer-proxy points at itself", name)
 		}
 		info.members = append(info.members, toStringSlice(mapping["proxies"])...)
 		info.use = append(info.use, toStringSlice(mapping["use"])...)
@@ -1077,6 +1084,7 @@ func resolveGroupDialerProxies(groupsConfig []map[string]any, providersConfig ma
 		if info.dialer == "" {
 			continue
 		}
+		applied := 0
 		for _, member := range info.members {
 			if _, isGroup := groups[member]; isGroup {
 				continue
@@ -1086,7 +1094,11 @@ func resolveGroupDialerProxies(groupsConfig []map[string]any, providersConfig ma
 			}
 			if _, exists := resolved[member]; !exists {
 				resolved[member] = info.dialer
+				applied++
 			}
+		}
+		if applied > 0 {
+			log.Infoln("proxy group [%s] dialer-proxy [%s] applied to %d member(s)", name, info.dialer, applied)
 		}
 		for _, providerName := range info.use {
 			provider, ok := providersConfig[providerName]
@@ -1099,7 +1111,7 @@ func resolveGroupDialerProxies(groupsConfig []map[string]any, providersConfig ma
 			}
 		}
 	}
-	return resolved
+	return resolved, nil
 }
 
 func toStringSlice(value any) []string {
