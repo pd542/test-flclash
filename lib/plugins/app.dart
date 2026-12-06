@@ -54,13 +54,20 @@ class App extends AppIconSource {
           floatingKeyboard.value = call.arguments as bool;
         case 'networkChanged':
           final state = call.arguments as Map;
-          _networkChanges.add(
-            NetworkState(
-              wifi: state['wifi'] as bool,
-              vpn: state['vpn'] as bool,
-            ),
-          );
-          unawaited(_reportNetworkType(state));
+          // 没有 wifi 也没有蜂窝（比如只剩 VPN，或者手机关了数据）：主动撤销上报，
+          // 让内核回到按网卡名判断，而不是把 10 分钟前的运营商结论一直挂着。
+          final hasLink = state['wifi'] == true || state['kind'] != null;
+          if (hasLink) {
+            _networkChanges.add(
+              NetworkState(
+                wifi: state['wifi'] as bool,
+                vpn: state['vpn'] as bool,
+              ),
+            );
+            unawaited(_reportNetworkType(state));
+          } else {
+            unawaited(_clearNetworkType());
+          }
         default:
           throw MissingPluginException();
       }
@@ -79,13 +86,33 @@ class App extends AppIconSource {
     try {
       await coreLib?.invokeMethod(
         method: CoreMethod.networkSet,
-        arguments: {'kind': kind, 'carrier': state['carrier'] as String? ?? ''},
+        // ttl 是内核里 override 的有效期。运营商是"状态"不是"值"：只要链路活着
+        // 它就一直对，每次回调都会续期；断网时下面用 ttl:-1 主动撤销，所以这里
+        // 不必像默认的 30 分钟那样长——短一点，换卡后更快纠正。
+        arguments: {
+          'kind': kind,
+          'carrier': state['carrier'] as String? ?? '',
+          'ttl': 600,
+        },
         // 内核在真换网时会清理旧连接和 DNS 缓存；2s 太短，会把已经生效的
         // 上报误记成失败（日志里报 Core method network.set timed out）。
         timeout: const Duration(seconds: 8),
       );
     } catch (error) {
       commonPrint.log('reportNetworkType error: $error');
+    }
+  }
+
+  /// 链路消失时撤销上报：内核收到负 ttl 会清掉 override，回到按默认路由判断。
+  Future<void> _clearNetworkType() async {
+    try {
+      await coreLib?.invokeMethod(
+        method: CoreMethod.networkSet,
+        arguments: {'kind': '', 'carrier': '', 'ttl': -1},
+        timeout: const Duration(seconds: 8),
+      );
+    } catch (error) {
+      commonPrint.log('clearNetworkType error: $error');
     }
   }
 

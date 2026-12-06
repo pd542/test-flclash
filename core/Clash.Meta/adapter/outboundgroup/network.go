@@ -31,6 +31,10 @@ const (
 	networkSyncTimeout     = 300 * time.Millisecond
 	networkJSONSyncTimeout = 200 * time.Millisecond
 	networkDefaultKey      = "default"
+	// A cellular answer without a carrier says nothing about which carrier is in
+	// use, so the group keeps what it had instead of guessing. The hold is capped:
+	// a ROM that never reports MCC+MNC must not pin the wrong route forever.
+	networkStickyMax = 5 * time.Minute
 )
 
 // NetworkOption is the `network` block of a network-aware group.
@@ -76,7 +80,8 @@ type Network struct {
 	selected string
 	snapshot nettype.Snapshot
 	lastAt   time.Time
-	selGen   uint64 // nettype generation this selection was computed from
+	selGen   uint64    // nettype generation this selection was computed from
+	stuckAt  time.Time // when the group started holding a member through an unknown carrier
 
 	refreshMu    sync.Mutex
 	refreshing   bool
@@ -303,16 +308,53 @@ func (n *Network) refresh() {
 	// next dial syncs again instead of trusting a stale answer.
 	gen := nettype.Generation()
 	snapshot := n.detect()
+
+	n.mu.RLock()
+	previous := n.selected
+	previousSnapshot := n.snapshot
+	stuckAt := n.stuckAt
+	n.mu.RUnlock()
+
+	// 蜂窝但不知道是哪家运营商：内核只能从网卡名看出 cellular，MCC+MNC 还没到
+	// （刚注册、双卡、或 ROM 屏蔽）。这时按 carrier 分档的配置会误落到
+	// cellular/default 档——在 CTWAP 下那一档就是 DIRECT，也就是整机没网。
+	// 所以保持不变，继续走上一张网选中的那条路，等真正的运营商上报来打破它。
+	if carrierUnknown(snapshot) && previous != "" {
+		if stuckAt.IsZero() {
+			stuckAt = time.Now()
+		}
+		if time.Since(stuckAt) < networkStickyMax {
+			n.mu.Lock()
+			n.snapshot, n.lastAt, n.selGen, n.stuckAt = snapshot, time.Now(), gen, stuckAt
+			n.mu.Unlock()
+			if previousSnapshot.Carrier != "" {
+				log.Infoln("[Network] group [%s] keeps %q: cellular carrier unknown, was %s",
+					n.Name(), previous, previousSnapshot.String())
+			}
+			return
+		}
+		// 超时仍拿不到：按已知信息重选一次，别把一条路粘死。
+		log.Warnln("[Network] group [%s] carrier unknown for %s, falling back to %s",
+			n.Name(), networkStickyMax, snapshot.String())
+	}
+
 	name := n.pick(snapshot)
 
 	n.mu.Lock()
-	previous := n.selected
-	n.selected, n.snapshot, n.lastAt, n.selGen = name, snapshot, time.Now(), gen
+	previous = n.selected
+	n.selected, n.snapshot, n.lastAt, n.selGen, n.stuckAt = name, snapshot, time.Now(), gen, time.Time{}
 	n.mu.Unlock()
 
 	if previous != name {
 		log.Infoln("[Network] group [%s] switched %q -> %q, network: %s", n.Name(), previous, name, snapshot.String())
 	}
+}
+
+// carrierUnknown reports whether the snapshot names the link but not the carrier,
+// which is everything the core can see on its own: an interface called ccmni3
+// says "cellular" and nothing more.
+func carrierUnknown(s nettype.Snapshot) bool {
+	return s.Kind == nettype.Cellular && s.Carrier == ""
 }
 
 func (n *Network) detect() nettype.Snapshot {

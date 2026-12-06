@@ -1,12 +1,17 @@
 package com.follow.clash.plugins
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.telephony.ServiceState
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import com.follow.clash.common.GlobalState
 
@@ -16,6 +21,11 @@ import com.follow.clash.common.GlobalState
 // network is its own TUN, which has no wifi/cellular transport and therefore no
 // carrier either. Watching every INTERNET-capable network instead means the
 // underlying Wi-Fi or cellular stays visible while the tunnel is up.
+//
+// The carrier is a SIM property, and only Android knows it. The core sees an
+// interface called ccmni3 and nothing else, so everything it can say on its own is
+// "cellular". MCC+MNC is therefore read here, from three sources in order of
+// trust, and pushed through network.set.
 class DefaultNetworkWatcher(
     private val connectivity: ConnectivityManager,
     private val context: Context,
@@ -44,18 +54,22 @@ class DefaultNetworkWatcher(
         }
     }
 
+    private var serviceCallback: Any? = null
+
     fun start() {
         if (registered) return
         snapshot()
         runCatching { connectivity.registerNetworkCallback(request, callback) }
             .onSuccess { registered = true }
             .onFailure { error -> GlobalState.log("Unable to watch networks: $error") }
+        startTelephony()
         handler.post(report)
     }
 
     fun stop() {
         handler.removeCallbacks(report)
         networks.clear()
+        stopTelephony()
         if (!registered) return
         runCatching { connectivity.unregisterNetworkCallback(callback) }
         registered = false
@@ -106,30 +120,112 @@ class DefaultNetworkWatcher(
         )
     }
 
-    // MCC+MNC first: it survives a localised operator name. getNetworkOperator()
-    // needs no permission, unlike the type-querying APIs that want READ_PHONE_STATE.
+    // MCC+MNC 是唯一权威来源，且不需要 READ_PHONE_STATE。三源按可信度读：
+    //   ① createForSubscriptionId(subId).networkOperator —— 当前注册网络（漫游时是访问网）
+    //   ② createForSubscriptionId(subId).simOperator     —— SIM 卡本身，没注册时也有值
+    //   ③ telephonyManager.networkOperator               —— 默认数据卡，双卡时可能不是这张
+    // 蜂窝刚 up 的头一两秒 ① 常常是空串，② 一定有值；两个都读才不会漏。
     private fun carrier(): String? {
         val telephony = telephony ?: return null
+        val subId = cellularSubId()
 
-        val operator = runCatching { telephony.networkOperator }.getOrNull().orEmpty()
-        if (operator.length >= 5 && operator.startsWith("460")) {
-            when (operator.substring(3)) {
-                "03", "05", "11" -> return "telecom"   // 中国电信
-                "01", "06", "09" -> return "unicom"    // 中国联通
-                "00", "02", "04", "07", "08" -> return "cmcc" // 中国移动
-                "15" -> return "broadnet"              // 中国广电
+        val perSub = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && subId >= 0) {
+            runCatching { telephony.createForSubscriptionId(subId) }.getOrNull()
+        } else null
+
+        val candidates = listOfNotNull(
+            perSub?.let { runCatching { it.networkOperator }.getOrNull() },
+            perSub?.let { runCatching { it.simOperator }.getOrNull() },
+            runCatching { telephony.networkOperator }.getOrNull(),
+            runCatching { telephony.simOperator }.getOrNull(),
+        )
+
+        for (raw in candidates) {
+            val normalized = normalizeMccMnc(raw)
+            if (normalized != null) {
+                // 记下来：下次蜂窝刚起、三源全空时先拿它顶上，别让内核退回 cellular
+                prefs?.edit()?.putString(LAST_CARRIER, normalized)?.apply()
+                return normalized
             }
         }
 
-        val name = runCatching { telephony.networkOperatorName }
-            .getOrNull().orEmpty().uppercase()
-        return when {
-            name.contains("TELECOM") || name.contains("电信") -> "telecom"
-            name.contains("UNICOM") || name.contains("联通") -> "unicom"
-            name.contains("MOBILE") || name.contains("移动") -> "cmcc"
-            name.contains("BROADNET") || name.contains("广电") -> "broadnet"
+        // ④ 本地缓存：ROM 屏蔽了 networkOperator/simOperator 时的最后一招
+        val cached = prefs?.getString(LAST_CARRIER, null)
+        if (cached != null) {
+            GlobalState.log("carrier unknown, using last known: $cached")
+        }
+        return cached
+    }
+
+    private fun normalizeMccMnc(raw: String?): String? {
+        val op = raw.orEmpty().trim()
+        // 460 是中国；长度不足 5 或不是 460 开头都当没读到
+        if (op.length < 5 || !op.startsWith("460")) return null
+        return when (op.substring(3).padStart(2, '0')) {
+            "03", "05", "11" -> "telecom"                 // 中国电信
+            "01", "06", "09" -> "unicom"                  // 中国联通
+            "00", "02", "04", "07", "08" -> "cmcc"        // 中国移动
+            "15" -> "broadnet"                            // 中国广电
             else -> null
         }
+    }
+
+    // 当前跑流量的那张蜂窝卡的 subId（双卡时差一位就会读成另一张卡的运营商）。
+    // API 30+ 直接读 NetworkCapabilities#subscriptionIds；低版本退化成第一张活跃 SIM。
+    // 读 MCC+MNC 与 subscriptionIds 都不需要 READ_PHONE_STATE。
+    private fun cellularSubId(): Int {
+        runCatching {
+            val subMgr = context.getSystemService(SubscriptionManager::class.java)
+            connectivity.allNetworks.forEach { network ->
+                val caps = connectivity.getNetworkCapabilities(network) ?: return@forEach
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return@forEach
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    caps.subscriptionIds.firstOrNull()?.let { return it }
+                }
+                subMgr?.activeSubscriptionInfoList
+                    ?.firstOrNull { it.simSlotIndex >= 0 }
+                    ?.subscriptionId
+                    ?.let { return it }
+            }
+        }
+        return -1
+    }
+
+    // network.set 是同步调用内核的，改完 carrier 之后要给内核一个"立刻重新判定"的
+    // 机会：onServiceStateChanged 在注册完成（STATE_IN_SERVICE）时才来，那一刻
+    // networkOperator 才从空串变成 46003 —— 补的就是那一段空窗。
+    private fun startTelephony() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val telephony = telephony ?: return
+        if (serviceCallback != null) return
+
+        val cb = object : TelephonyCallback(), TelephonyCallback.ServiceStateListener {
+            override fun onServiceStateChanged(state: ServiceState) {
+                schedule() // 500ms 去抖后重新上报，与网络回调共用同一条路
+            }
+        }
+
+        val subId = cellularSubId()
+        val tm = if (subId >= 0) {
+            runCatching { telephony.createForSubscriptionId(subId) }.getOrDefault(telephony)
+        } else telephony
+
+        runCatching {
+            tm.registerTelephonyCallback(context.mainExecutor, cb)
+            serviceCallback = cb
+        }.onFailure { error -> GlobalState.log("Unable to watch telephony: $error") }
+    }
+
+    private fun stopTelephony() {
+        val cb = serviceCallback as? TelephonyCallback ?: return
+        serviceCallback = null
+        runCatching {
+            telephony?.unregisterTelephonyCallback(cb)
+        }.onFailure { error -> GlobalState.log("Unable to stop telephony watch: $error") }
+    }
+
+    private val prefs: SharedPreferences? by lazy {
+        runCatching { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }.getOrNull()
     }
 
     private val telephony: TelephonyManager? by lazy {
@@ -138,3 +234,5 @@ class DefaultNetworkWatcher(
 }
 
 private const val SETTLE_MILLIS = 500L
+private const val PREFS_NAME = "flclash_network"
+private const val LAST_CARRIER = "last_carrier"
