@@ -44,7 +44,10 @@ func handleSetNetwork(params networkSetParams) (networkState, error) {
 	// 各自的超时或轮询周期到点才知道世界变了——这就是切换慢的来源。
 	// 同值重复上报（Android 每次信号变化都会上报）不会走到这里。
 	if before.Kind != after.Kind || before.Carrier != after.Carrier {
-		handleResetNetwork()
+		// 关连接、清 DNS 缓存可能超过 Flutter 侧 network.set 的 2s 超时。
+		// override 和世代已经在上面同步生效，组会在下一次拨号时重测；
+		// 剩下的清理放到后台做，别让一次成功的上报被 App 记成失败。
+		go handleResetNetwork()
 	}
 
 	return toNetworkState(after), nil

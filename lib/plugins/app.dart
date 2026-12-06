@@ -80,7 +80,9 @@ class App extends AppIconSource {
       await coreLib?.invokeMethod(
         method: CoreMethod.networkSet,
         arguments: {'kind': kind, 'carrier': state['carrier'] as String? ?? ''},
-        timeout: const Duration(seconds: 2),
+        // 内核在真换网时会清理旧连接和 DNS 缓存；2s 太短，会把已经生效的
+        // 上报误记成失败（日志里报 Core method network.set timed out）。
+        timeout: const Duration(seconds: 8),
       );
     } catch (error) {
       commonPrint.log('reportNetworkType error: $error');
