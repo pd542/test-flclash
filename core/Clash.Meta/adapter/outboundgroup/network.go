@@ -35,6 +35,16 @@ const (
 	// use, so the group keeps what it had instead of guessing. The hold is capped:
 	// a ROM that never reports MCC+MNC must not pin the wrong route forever.
 	networkStickyMax = 5 * time.Minute
+	// Unknown is not a network, it is a failed probe: Wi-Fi tearing down and
+	// cellular not yet handed the default route leave a window where no table has
+	// a usable route. Re-probe inside that window instead of acting on it.
+	networkUnknownRetryInterval = 200 * time.Millisecond
+	networkUnknownRetryBudget   = 5 * time.Second
+	// How long the previous pick survives an unbroken run of Unknown answers.
+	// Longer than the carrier hold because "no link at all" is usually a real
+	// outage rather than a reporting gap, and the honest member for that is the
+	// fallback one — but only after the link has had time to come back.
+	networkUnknownStickyMax = 60 * time.Second
 )
 
 // NetworkOption is the `network` block of a network-aware group.
@@ -319,23 +329,32 @@ func (n *Network) refresh() {
 	// （刚注册、双卡、或 ROM 屏蔽）。这时按 carrier 分档的配置会误落到
 	// cellular/default 档——在 CTWAP 下那一档就是 DIRECT，也就是整机没网。
 	// 所以保持不变，继续走上一张网选中的那条路，等真正的运营商上报来打破它。
-	if carrierUnknown(snapshot) && previous != "" {
+	//
+	// unknown 走同一条路，但理由不同：它不是"识别不出运营商"，是"什么都没探测到"
+	// ——wlan0 断开、ccmni2 还没接过默认路由的那几秒，detectByInterface 返回 false，
+	// Keys() 给出空列表，pick() 只能落到 default 档。19:56:16 那次整机断网 2 分 22 秒
+	// 就是这么来的（日志里 switched "电信出口" -> "DIRECT", network: unknown）。
+	if !concrete(snapshot) && previous != "" {
+		limit := networkStickyMax
+		if snapshot.Kind == nettype.Unknown {
+			limit = networkUnknownStickyMax
+		}
 		if stuckAt.IsZero() {
 			stuckAt = time.Now()
 		}
-		if time.Since(stuckAt) < networkStickyMax {
+		if time.Since(stuckAt) < limit {
 			n.mu.Lock()
 			n.snapshot, n.lastAt, n.selGen, n.stuckAt = snapshot, time.Now(), gen, stuckAt
 			n.mu.Unlock()
-			if previousSnapshot.Carrier != "" {
-				log.Infoln("[Network] group [%s] keeps %q: cellular carrier unknown, was %s",
-					n.Name(), previous, previousSnapshot.String())
+			if previousSnapshot.String() != snapshot.String() {
+				log.Infoln("[Network] group [%s] keeps %q on %s, was %s",
+					n.Name(), previous, snapshot.String(), previousSnapshot.String())
 			}
 			return
 		}
 		// 超时仍拿不到：按已知信息重选一次，别把一条路粘死。
-		log.Warnln("[Network] group [%s] carrier unknown for %s, falling back to %s",
-			n.Name(), networkStickyMax, snapshot.String())
+		log.Warnln("[Network] group [%s] stuck on %s for %s, falling back to %s",
+			n.Name(), snapshot.String(), limit, n.pick(snapshot))
 	}
 
 	name := n.pick(snapshot)
@@ -350,14 +369,48 @@ func (n *Network) refresh() {
 	}
 }
 
-// carrierUnknown reports whether the snapshot names the link but not the carrier,
-// which is everything the core can see on its own: an interface called ccmni3
-// says "cellular" and nothing more.
-func carrierUnknown(s nettype.Snapshot) bool {
-	return s.Kind == nettype.Cellular && s.Carrier == ""
+// concrete reports whether the snapshot names a real network the group can act on.
+//
+// Two answers fail that test, for different reasons:
+//   - Unknown: the probe itself failed. The route table was mid-rebuild (Wi-Fi
+//     gone, cellular not yet up), so there is nothing to act on — retrying is the
+//     answer, not re-picking.
+//   - cellular without a carrier: the link is known but the carrier is not, and
+//     the core can never know it on its own; an interface called ccmni3 says
+//     "cellular" and nothing more.
+//
+// Both would otherwise fall through to the `default` key, which on 电信 CTWAP is
+// DIRECT — a dead link.
+func concrete(s nettype.Snapshot) bool {
+	if s.Kind == nettype.Unknown {
+		return false
+	}
+	if s.Kind == nettype.Cellular && s.Carrier == "" {
+		return false
+	}
+	return true
 }
 
 func (n *Network) detect() nettype.Snapshot {
+	// Unknown means "the probe could not see any usable route", not "the device is
+	// on an unnamed network". A 200 ms retry turns the route-table rebuild that
+	// happens on a Wi-Fi to cellular handover into a blip instead of a switch to
+	// the fallback member.
+	deadline := time.Now().Add(networkUnknownRetryBudget)
+
+	for {
+		snapshot := n.detectOnce()
+		if snapshot.Kind != nettype.Unknown {
+			return snapshot
+		}
+		if time.Now().After(deadline) {
+			return snapshot
+		}
+		time.Sleep(networkUnknownRetryInterval)
+	}
+}
+
+func (n *Network) detectOnce() nettype.Snapshot {
 	if n.probeURL != "" {
 		if snapshot, ok := nettype.Probe(n.probeURL, n.probeTO); ok {
 			return snapshot
